@@ -68,6 +68,8 @@ import { resolveDayTokens } from '../utils/classroomScheduleImport';
 import { COURSE_MEETINGS_COLLECTION, TERMS_COLLECTION } from '../utils/classroomUtilizationSchema';
 import { buildRoomUtilizationMetaKey } from '../utils/roomUtilizationMeta';
 import { buildAskCapitalPlan, CAPITAL_PLAN_INSTRUCTIONS } from '../utils/askCapitalPlanContext';
+import { logUsage, logUsageVisit } from '../utils/usageLog';
+import UsagePanel from './UsagePanel.jsx';
 
 const DEFAULT_PUBLIC_AI_BASE_URL = 'https://github-stakeholder-ai.onrender.com';
 const SCENARIO_OP_PERSIST_ENABLED = String(import.meta.env.VITE_SCENARIO_OP_PERSIST || 'false').toLowerCase() === 'true';
@@ -12500,6 +12502,15 @@ const StakeholderMap = ({
   };
   const isAdminMode = mode === 'admin';
   const isClientMode = mode === 'client';
+  // Anonymous usage logging (src/utils/usageLog.js). trackUsage is stable and
+  // reads universityId through a ref, so handlers can call it without adding
+  // a dependency. Fire-and-forget: never awaited, never throws.
+  const usageUniversityIdRef = useRef(universityId);
+  usageUniversityIdRef.current = universityId;
+  const trackUsage = useCallback((event) => logUsage(usageUniversityIdRef.current, event), []);
+  useEffect(() => {
+    logUsageVisit(universityId);
+  }, [universityId]);
   const isAdminCombinedMode = isAdminMode && engagementMode;
   const isTechnicalOnlyMode = Boolean(technicalMode);
   const isDemoPublicMode = !isAdminMode && !engagementMode && !technicalMode;
@@ -14013,6 +14024,7 @@ const StakeholderMap = ({
   }, []);
   const onExportBuildingResourcePdf = useCallback(() => {
     if (!buildingResourceModal.entry || buildingResourceModal.kind !== 'deferred') return;
+    trackUsage('export');
     try {
       const doc = new jsPDF('p', 'pt', 'letter');
       const pageWidth = doc.internal.pageSize.getWidth();
@@ -18113,6 +18125,7 @@ const StakeholderMap = ({
       alert('Select one or more rooms before exporting Reno Scenario.');
       return;
     }
+    trackUsage('export');
     try {
       const doc = new jsPDF('p', 'pt', 'letter');
       const pageWidth = doc.internal.pageSize.getWidth();
@@ -18275,6 +18288,7 @@ const StakeholderMap = ({
       alert('No scenario comparison available yet.');
       return;
     }
+    trackUsage('export');
     try {
       const doc = new jsPDF('p', 'pt', 'letter');
       const pageWidth = doc.internal.pageSize.getWidth();
@@ -20758,6 +20772,7 @@ const StakeholderMap = ({
   }, []);
 
   const onExplain = useCallback(async () => {
+    trackUsage('explain');
     setAiErr('');
     setAiLoading(true);
     setAiResult(null);
@@ -20787,6 +20802,7 @@ const StakeholderMap = ({
   }, [explainFloor, floorStats, panelStats, selectedBuildingId, selectedBuilding, selectedFloor, universityId]);
 
   const onExplainCampus = useCallback(async () => {
+    trackUsage('explain');
     setAiCampusErr('');
     setAiCampusLoading(true);
     setAiCampusResult(null);
@@ -20989,6 +21005,7 @@ const StakeholderMap = ({
   }, [aiScenarioComparePending, scenarioAssignedDept, scenarioTotals, onCompareScenario]);
 
   const onExplainBuilding = useCallback(async () => {
+    trackUsage('explain');
     setAiBuildingErr('');
     setAiBuildingLoading(true);
     setAiBuildingResult(null);
@@ -21050,6 +21067,7 @@ const StakeholderMap = ({
       alert('No floor loaded.');
       return;
     }
+    trackUsage('export');
     const selectedIdsForExport = floorLegendSelection ? (floorLegendLookup.get(floorLegendSelection) || []) : [];
     const selectionIdsFromHighlight = getHighlightIdsForSelection(roomEditSelectionRef.current || []);
     const highlightIds = floorHighlightIdsRef.current || [];
@@ -22204,6 +22222,7 @@ const collectSpaceRows = useCallback(async (buildingFilter = '__all__', deptFilt
   ]);
 
   const onAskRun = useCallback(async () => {
+    trackUsage('ask');
     setAskErr('');
     setAskLoading(true);
     setAskResult(null);
@@ -22811,6 +22830,7 @@ const collectSpaceRows = useCallback(async (buildingFilter = '__all__', deptFilt
 
   const onExportAskResultPdf = useCallback(() => {
     if (!askResult) return;
+    trackUsage('export');
     try {
       const doc = new jsPDF('p', 'pt', 'letter');
       const pageWidth = doc.internal.pageSize.getWidth();
@@ -23328,6 +23348,7 @@ const collectSpaceRows = useCallback(async (buildingFilter = '__all__', deptFilt
   const onAskZoomToRow = useCallback((rowIndex) => {
     const target = askZoomTargets[rowIndex];
     if (!target) return;
+    trackUsage('zoom_to');
     setAskResultCollapsed(true);
     const loadedUrl = currentFloorUrlRef.current || currentFloorContextRef.current?.url || '';
     const targetUrl = buildFloorUrl(target.folder, target.floorId);
@@ -23412,6 +23433,7 @@ const collectSpaceRows = useCallback(async (buildingFilter = '__all__', deptFilt
   ]);
 
   const handleExportCherokeePhotos = useCallback(async () => {
+    trackUsage('export');
     setExportingCherokeePhotos(true);
     setCherokeePhotoExportMessage('');
     try {
@@ -23480,6 +23502,7 @@ const collectSpaceRows = useCallback(async (buildingFilter = '__all__', deptFilt
   const exportSpaceCsv = useCallback(async (explicitBuilding, modeOverride) => {
     const buildingArg = (explicitBuilding && typeof explicitBuilding === 'object') ? null : explicitBuilding;
     const mode = modeOverride || exportSpaceMode || 'rooms';
+    trackUsage('export');
     setExportingSpaceData(true);
     setExportSpaceMessage(mode === 'summary' ? 'Preparing summary export...' : 'Building export data...');
     try {
@@ -29215,6 +29238,7 @@ useEffect(() => {
         const docRef = await addDoc(markersCollection, markerData);
         markerId = docRef.id;
         persisted = true;
+        trackUsage('survey_submit');
       } catch (err) {
         console.warn('[Engagement] marker save failed; keeping local-only marker', err);
       }
@@ -30481,6 +30505,7 @@ useEffect(() => {
       alert('No building selected for export.');
       return;
     }
+    trackUsage('export');
     if (!availableFloors.length) {
       alert('No floors available for export.');
       return;
@@ -34315,6 +34340,8 @@ useEffect(() => {
                 )}
               </div>
               )}
+
+              {showFullMapfluenceControls && <UsagePanel universityId={universityId} />}
 
               {!stakeholderWorkflowActive && !technicalMode && (
               <div

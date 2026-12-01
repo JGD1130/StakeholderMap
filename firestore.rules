@@ -94,6 +94,31 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
+    // Anonymous usage log (src/utils/usageLog.js). Public create of exactly
+    // { tenant, event, ts, sid, admin } -- no free text, no identity. Read is
+    // admin-only for the doc's tenant ('sarpy' usage maps to the
+    // 'sarpy-county' roles); written per-tenant so the admin panel's
+    // where('tenant','==',X) list query is provable. Immutable: no
+    // update/delete for anyone.
+    function canReadUsage(tenant) {
+      return (tenant == 'hastings' && isUniversityAdmin('hastings'))
+        || (tenant == 'sarpy' && isUniversityAdmin('sarpy-county'));
+    }
+
+    match /usage/{id} {
+      allow create: if request.resource.data.keys().hasOnly(['tenant', 'event', 'ts', 'sid', 'admin'])
+        && request.resource.data.keys().hasAll(['tenant', 'event', 'ts', 'sid', 'admin'])
+        && request.resource.data.tenant in ['hastings', 'sarpy']
+        && request.resource.data.event in ['visit', 'ask', 'explain', 'export', 'survey_submit', 'zoom_to']
+        && request.resource.data.sid is string
+        && request.resource.data.sid.size() > 0
+        && request.resource.data.sid.size() < 40
+        && request.resource.data.admin is bool
+        && request.resource.data.ts == request.time;
+      allow read: if canReadUsage(resource.data.tenant);
+      allow update, delete: if false;
+    }
+
     match /universities/{universityId} {
       allow read: if true;
       allow write: if isUniversityAdmin(universityId);
