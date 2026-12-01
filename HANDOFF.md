@@ -243,6 +243,51 @@ On cloud save success, the local draft is deleted. On cloud save failure, the dr
 
 ---
 
+## Recent Changes (2026-12-01) — Anonymous usage logging + admin Usage panel (`513553e`)
+
+Anonymous usage counts for the public tenant pages, plus an admin-only "Usage" panel. Front end + Firestore rules only. `server.js` untouched, so no Render deploy. Rules were deployed 2026-12-01 (`firebase.cmd deploy --only firestore:rules`). Verified on the live site by the user.
+
+**Logging** (`src/utils/usageLog.js`):
+- One doc per event in the top-level `usage` collection, with exactly `{ tenant, event, ts: serverTimestamp(), sid, admin }`. No question text, names, or IP.
+- `tenant` is `hastings` or `sarpy` (mapped from `hastings` / `sarpy-county` via `getTenantId`). Other tenants, such as Cherokee, are skipped client-side.
+- Events: `visit`, `ask`, `explain`, `export`, `survey_submit`, `zoom_to`.
+- `sid` is a random 32-char ID stored in localStorage (`mf_usage_sid`). If storage fails, nothing is logged.
+- A `visit` is logged at most once per browser per tenant per local day (`mf_usage_visit_day_<tenant>`). The day is marked before the write, so a failed write isn't retried that day.
+- `admin` uses the same test as the `/admin` gate: the global `admin` claim, or `role == 'admin'` in that tenant's roles doc. The result is cached per uid. With nobody signed in, it returns false without reading the roles doc.
+- Fire-and-forget: callers never await it and every error is swallowed. A rules rejection shows nothing to the user.
+
+**Call sites** (`StakeholderMap.jsx`, `trackUsage(event)`):
+- `visit`: on mount, in every mode (public, client, admin).
+- `ask`: `onAskRun`.
+- `explain`: `onExplain`, `onExplainBuilding`, `onExplainCampus`.
+- `export`: 10 export handlers (PDFs, space CSV, Cherokee photos).
+- `survey_submit`: only after the engagement marker `addDoc` succeeds.
+- `zoom_to`: `onAskZoomToRow`.
+
+**Rules** (`match /usage/{id}`):
+- Public create only if the keys are exactly those five, tenant is in `['hastings','sarpy']`, event is a listed value, `sid` is a 1–39 char string, `admin` is a bool, and `ts == request.time`.
+- Read only for that tenant's admins (`sarpy` maps to the `sarpy-county` roles).
+- No update or delete for anyone. Clean up test docs with owner credentials, such as REST with the Firebase CLI token.
+
+**Usage panel** (`src/components/UsagePanel.jsx`):
+- Shown when `showFullMapfluenceControls` is set (admin mode, not engagement or technical). It's a collapsible "Usage" section that loads on expand.
+- It queries `where('tenant','==',X)` only, so no composite index is needed. The 12-week window (Monday-start, local time) is applied client-side.
+- Shows a `CategoryBars` chart of weekly unique visitors (distinct `sid` over any event), plus a table of Uniq / Visits / Ask / Explain / Exports / Surveys.
+- The "Include admin activity" toggle is off by default.
+
+**Verified (2026-12-01):**
+- Headless Chrome with no sign-in on localhost `/hastings`: 1 `visit` doc, and none on reload. Ask and Explain campus each wrote one doc with `admin: false`.
+- No roles reads. A write forced to fail the rules showed no dialog, no error text and no uncaught rejection.
+- Unauthenticated REST: bad tenant, extra key, bad event, 40-char sid, non-bool admin, and a public list were all 403.
+- The user checked the admin panel locally (1/1/1/1) and on the live site. The test docs were deleted afterwards.
+
+### Open items
+- The public page logs a console warning that predates this change: "Unable to compute Hastings building-level utilization: Missing or insufficient permissions." The public page reads the admin-only `courseMeetings`/`terms` collections. It's console-only and was left alone.
+- The panel reads every `usage` doc for the tenant (no date filter in the query). Add a `ts >=` filter (needs a tenant+ts composite index) if volume grows.
+- `functions/*` has uncommitted changes (Node 22, firebase-functions 7, firebase-admin 14) that are not part of this work.
+
+---
+
 ## Recent Changes (2026-11-20) — Ask Mapfluence "Zoom to" on room result rows (`646d38a`)
 
 When an Ask answer is a table with Building + Room columns, each row gets a "Zoom to" button in a last column. Front end only; `server.js` untouched, so no Render deploy.
