@@ -243,7 +243,7 @@ On cloud save success, the local draft is deleted. On cloud save failure, the dr
 
 ---
 
-## Recent Changes (2026-12-02) — Hastings class schedule: retry after Render cold start
+## Recent Changes (2026-12-02) — Hastings class schedule: retry after Render cold start (`ba7308d`)
 
 **Bug:** Returning visitors to public `/hastings` sometimes saw "No schedule data is available for this room." in classroom popups for rooms that do have classes. A hard refresh "fixed" it. Front end only (`StakeholderMap.jsx`). `server.js` untouched, so no Render deploy is needed.
 
@@ -268,6 +268,8 @@ On cloud save success, the local draft is deleted. On cloud save failure, the dr
 - The same with health kept down: a `visibilitychange` at 50s reloaded the schedule and the popup filled in.
 - `/sarpy-county`, 40s: 0 `class-schedule` requests.
 - `npm run build` passes.
+- The user checked localhost by hand and confirmed it works.
+- Pushed `ba7308d` to `feature/multi-university-refactor` (triggers the GitHub Pages deploy). The Actions run and the live site were not checked from the session (`gh` isn't installed).
 
 ### Open items
 - Not done (deferred by the user): `public/version.json` plus an auto-reload when a new build is deployed, to guard against long-lived tabs running an old build.
