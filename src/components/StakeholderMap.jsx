@@ -4670,6 +4670,23 @@ const AI_HEALTH_TIMEOUT_MS = 12000;
 const AI_ROOMS_TIMEOUT_MS = 25000;
 const AI_ROOMS_READY_TIMEOUT_MS = 12000;
 const AI_WAKE_RETRY_DELAY_MS = 2500;
+// Class schedule (Hastings room popups). A sleeping Render instance has to
+// wake AND re-parse the workbook (its parsed copy is in-memory only), which
+// can exceed the old 12s timeout -- the load then failed once and never
+// retried, leaving every popup empty until a manual refresh. 60s matches the
+// admin Import Schedule path (classroomScheduleImport.js).
+const CLASS_SCHEDULE_TIMEOUT_MS = 60000;
+const CLASS_SCHEDULE_RETRY_DELAYS_MS = [3000, 10000, 30000];
+
+// Worth retrying: timeouts, network failures (incl. CORS-less error pages
+// while Render wakes), and 5xx. A 404/"no workbook" or other 4xx is final.
+function isTransientClassScheduleError(err) {
+  if (!err) return false;
+  const status = Number(err.status);
+  if (Number.isFinite(status) && status > 0) return status >= 500;
+  if (isAbortLikeError(err)) return true;
+  return err.name === 'TypeError';
+}
 
 function isAbortLikeError(err) {
   if (!err) return false;
@@ -12980,8 +12997,17 @@ const StakeholderMap = ({
     source: '',
     sheet: '',
     error: '',
-    missing: false
+    missing: false,
+    loading: false
   });
+  // Bumped to re-run the class-schedule load effect (AI server recovered, or
+  // the tab became visible again) when the first load came back empty.
+  const [classScheduleReloadTick, setClassScheduleReloadTick] = useState(0);
+  // Latest schedule state for code that outlives a render: the room popup
+  // reads it when it is (re)drawn, and the recovery triggers check it.
+  const classScheduleLiveRef = useRef(null);
+  // Set by the open room popup to redraw itself; cleared when it closes.
+  const openRoomPopupRefreshRef = useRef(null);
   const [utilizationHeatmapOn, setUtilizationHeatmapOn] = useState(false);
   const [strategicSeatRatio, setStrategicSeatRatio] = useState(STRATEGIC_DEFAULT_SEAT_RATIO);
   const [strategicTargetUtilization, setStrategicTargetUtilization] = useState(STRATEGIC_DEFAULT_TARGET_UTILIZATION);
@@ -13249,6 +13275,12 @@ const StakeholderMap = ({
       hasMultipleSessions: sessionLabels.length > 1
     };
   }, [getPreferredRoomScheduleSession, getScheduleEntriesForRoom]);
+  classScheduleLiveRef.current = {
+    isHastings: isHastingsCollegeInstance,
+    rows: classScheduleRows,
+    meta: classScheduleMeta,
+    getRoomWeeklyScheduleSnapshot
+  };
   // Ask availability query (Hastings). `override` = { dayTokens, minutes, windowEndMinutes };
   // a room is free only if no class in the query's block overlaps that whole window.
   // Every room is checked against ONE block for the whole query (the same Block 1/Block 2
@@ -20746,13 +20778,17 @@ const StakeholderMap = ({
   const fetchClassSchedule = useCallback(async () => {
     const res = await guardedAiFetch('/ai/class-schedule', {
       cache: 'no-store',
-      timeoutMs: 12000
+      timeoutMs: CLASS_SCHEDULE_TIMEOUT_MS
     });
 
     const raw = await res.text();
     let json = null;
     try { json = JSON.parse(raw); } catch {}
-    if (!res.ok) throw new Error(json?.error || raw || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(json?.error || raw || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     return json;
   }, []);
 
@@ -22370,9 +22406,11 @@ const collectSpaceRows = useCallback(async (buildingFilter = '__all__', deptFilt
           setAskResult({
             answer: 'Class schedule data is not loaded for Hastings College yet.',
             bullets: [
-              classScheduleMeta.missing
-                ? 'No class schedule workbook was found on the AI server.'
-                : (classScheduleMeta.error || 'Schedule data needs to be loaded before this query can run.')
+              classScheduleMeta.loading
+                ? 'The class schedule is still loading from the AI server. Try again in a moment.'
+                : classScheduleMeta.missing
+                  ? 'No class schedule workbook was found on the AI server.'
+                  : (classScheduleMeta.error || 'Schedule data needs to be loaded before this query can run.')
             ],
             resultType: 'none',
             columns: [],
@@ -25811,7 +25849,8 @@ useEffect(() => {
         source: '',
         sheet: '',
         error: '',
-        missing: false
+        missing: false,
+        loading: false
       });
       return undefined;
     }
@@ -25819,34 +25858,82 @@ useEffect(() => {
     setClassScheduleMeta((prev) => ({
       ...prev,
       error: '',
-      missing: false
+      missing: false,
+      loading: true
     }));
     (async () => {
-      try {
-        const data = await fetchClassSchedule();
-        if (cancelled) return;
-        setClassScheduleRows(Array.isArray(data?.rows) ? data.rows : []);
-        setClassScheduleMeta({
-          source: String(data?.source || ''),
-          sheet: String(data?.sheet || ''),
-          error: '',
-          missing: false
-        });
-      } catch (err) {
-        if (cancelled) return;
-        const message = normalizeAiClientErrorMessage(err);
-        const missing = /no class schedule workbook found/i.test(message) || /http 404/i.test(message);
-        setClassScheduleRows([]);
-        setClassScheduleMeta({
-          source: '',
-          sheet: '',
-          error: missing ? '' : message,
-          missing
-        });
+      // Retries transient failures (cold Render start, network, 5xx) with
+      // backoff instead of giving up after one attempt. Popups show
+      // "Loading class schedule…" while loading is true.
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          const data = await fetchClassSchedule();
+          if (cancelled) return;
+          setClassScheduleRows(Array.isArray(data?.rows) ? data.rows : []);
+          setClassScheduleMeta({
+            source: String(data?.source || ''),
+            sheet: String(data?.sheet || ''),
+            error: '',
+            missing: false,
+            loading: false
+          });
+          return;
+        } catch (err) {
+          if (cancelled) return;
+          const message = normalizeAiClientErrorMessage(err);
+          const missing = /no class schedule workbook found/i.test(message) || /http 404/i.test(message);
+          const retryDelayMs = CLASS_SCHEDULE_RETRY_DELAYS_MS[attempt];
+          if (!missing && retryDelayMs != null && isTransientClassScheduleError(err)) {
+            console.warn(`Class schedule load failed (attempt ${attempt + 1}); retrying in ${retryDelayMs / 1000}s`, err);
+            await wait(retryDelayMs);
+            if (cancelled) return;
+            continue;
+          }
+          console.warn('Class schedule load failed; will retry when the AI server is back or the tab is revisited', err);
+          setClassScheduleRows([]);
+          setClassScheduleMeta({
+            source: '',
+            sheet: '',
+            error: missing ? '' : message,
+            missing,
+            loading: false
+          });
+          return;
+        }
       }
     })();
     return () => { cancelled = true; };
-  }, [fetchClassSchedule, isHastingsCollegeInstance]);
+  }, [fetchClassSchedule, isHastingsCollegeInstance, classScheduleReloadTick]);
+
+  // Recovery triggers for a schedule load that ended empty (retries
+  // exhausted, rate-limited, etc.): reload when the AI health ping comes back
+  // ok, or when the tab becomes visible again. A genuine "no workbook" result
+  // (missing) is not retried this way.
+  const requestClassScheduleReloadIfEmpty = useCallback(() => {
+    const live = classScheduleLiveRef.current;
+    if (!live?.isHastings) return;
+    if (live.rows?.length || live.meta?.loading || live.meta?.missing) return;
+    setClassScheduleReloadTick((tick) => tick + 1);
+  }, []);
+
+  useEffect(() => {
+    if (aiStatus === 'ok') requestClassScheduleReloadIfEmpty();
+  }, [aiStatus, requestClassScheduleReloadIfEmpty]);
+
+  useEffect(() => {
+    if (!isHastingsCollegeInstance || typeof document === 'undefined') return undefined;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') requestClassScheduleReloadIfEmpty();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [isHastingsCollegeInstance, requestClassScheduleReloadIfEmpty]);
+
+  // Redraw an open room popup when schedule data/state changes, so a popup
+  // opened while "Loading class schedule…" fills in without another click.
+  useEffect(() => {
+    try { openRoomPopupRefreshRef.current?.(); } catch {}
+  }, [classScheduleRows, classScheduleMeta]);
 
   useEffect(() => {
     let cancelled = false;
@@ -30126,9 +30213,21 @@ useEffect(() => {
             </div>
           `
           : '';
+        // Read the schedule from the live ref, not this click's closure, so a
+        // redraw after the schedule finishes loading shows the new data.
+        const liveSchedule = classScheduleLiveRef.current || {};
+        const liveScheduleRows = liveSchedule.rows || classScheduleRows;
+        const liveScheduleMeta = liveSchedule.meta || classScheduleMeta;
         const weeklyScheduleSnapshot = (isClassroomType && isHastingsCollegeInstance)
-          ? getRoomWeeklyScheduleSnapshot(buildingName, roomNum2 || roomLabel || '')
+          ? (liveSchedule.getRoomWeeklyScheduleSnapshot || getRoomWeeklyScheduleSnapshot)(buildingName, roomNum2 || roomLabel || '')
           : null;
+        const emptyScheduleText = liveScheduleRows.length
+          ? 'No weekly schedule data is available for this room in the selected block.'
+          : liveScheduleMeta.loading
+            ? 'Loading class schedule…'
+            : liveScheduleMeta.missing
+              ? 'Schedule workbook is not loaded on the AI server.'
+              : 'No schedule data is available for this room.';
         const useWideWeeklyScheduleLayout = Boolean(isClassroomType && isHastingsCollegeInstance);
         const hasWeeklyScheduleEntries = Boolean(weeklyScheduleSnapshot?.sessionEntries?.length);
         const weeklyScheduleLines = hasWeeklyScheduleEntries
@@ -30158,7 +30257,7 @@ useEffect(() => {
                 : ''}
               ${weeklyScheduleLines.length
                 ? `<div style="margin-top:6px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:18px;row-gap:8px;align-items:start;">${weeklyScheduleLines.join('')}</div>`
-                : `<div style="margin-top:4px;color:#555;">${classScheduleRows.length ? 'No weekly schedule data is available for this room in the selected block.' : (classScheduleMeta.missing ? 'Schedule workbook is not loaded on the AI server.' : 'No schedule data is available for this room.')}</div>`}
+                : `<div style="margin-top:4px;color:#555;">${emptyScheduleText}</div>`}
             </div>
           `
           : '';
@@ -30210,7 +30309,19 @@ useEffect(() => {
         .setHTML(renderReadOnlyPopup())
         .addTo(map);
 
+      // Lets the schedule loader redraw this popup when data arrives (see
+      // openRoomPopupRefreshRef). Only the newest room popup registers.
+      const refreshThisRoomPopup = () => {
+        if (!popup.isOpen()) return;
+        popup.setHTML(renderReadOnlyPopup());
+        attachReadOnlyEvents();
+      };
+      openRoomPopupRefreshRef.current = refreshThisRoomPopup;
+
       popup.on('close', () => {
+        if (openRoomPopupRefreshRef.current === refreshThisRoomPopup) {
+          openRoomPopupRefreshRef.current = null;
+        }
         if (!moveMode && !pendingMove) {
           const ids = getHighlightIdsForSelection(roomEditSelectionRef.current || []);
           setFloorHighlight(ids.length ? ids : null);

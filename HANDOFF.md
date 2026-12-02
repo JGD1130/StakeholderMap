@@ -243,6 +243,38 @@ On cloud save success, the local draft is deleted. On cloud save failure, the dr
 
 ---
 
+## Recent Changes (2026-12-02) — Hastings class schedule: retry after Render cold start
+
+**Bug:** Returning visitors to public `/hastings` sometimes saw "No schedule data is available for this room." in classroom popups for rooms that do have classes. A hard refresh "fixed" it. Front end only (`StakeholderMap.jsx`). `server.js` untouched, so no Render deploy is needed.
+
+**Cause:**
+- The schedule is not a static Pages file. It comes from the AI server's `GET /class-schedule`, fetched with `no-store`, so browser caching was not involved.
+- When Render has spun down, the first request has to wake the instance and also re-parse the workbook, because `classScheduleCache` in `server.js` is in memory only.
+- The page gave that one request 12s, then set the rows to `[]` and never retried. The health ping warmed the server shortly afterwards, which is why a refresh worked.
+- Checked and ruled out: no service worker, no localStorage/sessionStorage/IndexedDB copy of schedule or room data, and block selection (`getPreferredRoomScheduleSession`: October onward means Block 2) uses `new Date()` on every click.
+
+**Fix:**
+- Timeout 12s → 60s (`CLASS_SCHEDULE_TIMEOUT_MS`, matching the admin Import Schedule path).
+- Transient failures retry after 3s, 10s and 30s (`CLASS_SCHEDULE_RETRY_DELAYS_MS`). Transient means timeout, network/CORS-less error, or 5xx; see `isTransientClassScheduleError`. A 404 or "no workbook found" is final. `fetchClassSchedule` now sets `err.status`.
+- If the load still ends empty, it runs again (via `classScheduleReloadTick`) when the AI health ping flips to `ok` or when the tab becomes visible. It is skipped if rows are already loaded, a load is in flight, or the workbook is missing.
+- `classScheduleMeta.loading` makes the popup say "Loading class schedule…" instead of "No schedule data…". Ask's empty-classroom query also says the schedule is still loading.
+- The room popup reads schedule state from `classScheduleLiveRef` (updated every render), not from its click-time closure. It registers `openRoomPopupRefreshRef`, so an open popup redraws when the schedule arrives. Only the newest room popup registers, and it clears the ref on close.
+- Every new path is gated on `isHastingsCollegeInstance`. Other tenants make no schedule requests and get no new listeners.
+
+**Verified (2026-12-02):** localhost dev, headless Chrome, Morrison-Reeves LEVEL_1 room 121, popup opened at about 12s:
+- Warm server: the popup shows the Fall 2026 Block 2 schedule immediately.
+- Cold start (schedule and health requests held 70s): "Loading class schedule…", then attempt 1 timed out at 60s, the retry fired at 63s, and the open popup filled in at 72s with no refresh or re-click.
+- 503s for 55s: all retries exhausted at 44s ("No schedule data…"). The health ping recovered at 61s and the popup filled in at 64s.
+- The same with health kept down: a `visibilitychange` at 50s reloaded the schedule and the popup filled in.
+- `/sarpy-county`, 40s: 0 `class-schedule` requests.
+- `npm run build` passes.
+
+### Open items
+- Not done (deferred by the user): `public/version.json` plus an auto-reload when a new build is deployed, to guard against long-lived tabs running an old build.
+- The cold-start cost itself is unchanged. A paid Render plan, or keeping the parsed schedule somewhere persistent, would remove the wait.
+
+---
+
 ## Recent Changes (2026-12-01) — Anonymous usage logging + admin Usage panel (`513553e`)
 
 Anonymous usage counts for the public tenant pages, plus an admin-only "Usage" panel. Front end + Firestore rules only. `server.js` untouched, so no Render deploy. Rules were deployed 2026-12-01 (`firebase.cmd deploy --only firestore:rules`). Verified on the live site by the user.
